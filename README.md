@@ -252,14 +252,17 @@ use Esoul\Cqrs\Helpers\Discovery;
 Discovery::setCacheDirectory(__DIR__ . '/var/cache/cqrs');
 ```
 
-When you call `discoverHandlers(..., cache: true)`, the buses use fixed cache keys:
+When you call `discoverHandlers(..., cache: true)`, the buses use the cache keys `command_handlers` and `query_handlers`. Each cache entry is also scoped to the discovered directory, root namespace and filters, so discovering several directories with the same key keeps a separate entry for each.
 
-- `command_handlers`
-- `query_handlers`
+A cache entry is reused only while the discovered PHP files stay the same: adding, removing or modifying (changing the modification time of) any file in the directory rebuilds it automatically. A cache hit skips loading and reflecting the classes in the directory; the directory is still scanned to check the files.
 
-Cache entries are reused only when the cache file is newer than or equal to the newest discovered source file. If matching source files change, discovery rebuilds the cache automatically.
+Cache files are written atomically (a temporary file renamed over the target), so several processes can share one cache directory, for example parallel test runners.
 
-If no cache directory is configured, discovery still works and simply skips caching.
+To disable caching, set the cache directory to `null` (the default) or call `discoverHandlers(..., cache: false)`:
+
+```php
+Discovery::setCacheDirectory(null);
+```
 
 ## Handler Instantiation
 
@@ -312,7 +315,7 @@ The buses throw `RuntimeException` when:
 - the instantiated class does not implement the required handler interface
 - `SimpleHandlerFactory` is asked to instantiate a class that does not exist
 
-`Discovery::setCacheDirectory()` also throws `RuntimeException` if the cache directory cannot be created.
+`Discovery::setCacheDirectory()` also throws `RuntimeException` if the cache directory cannot be created, and `Discovery::get()` throws it if a cache file cannot be written.
 
 ## Notes
 
