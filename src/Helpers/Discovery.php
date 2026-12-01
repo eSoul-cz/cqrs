@@ -4,14 +4,15 @@ declare(strict_types=1);
 
 namespace Esoul\Cqrs\Helpers;
 
+use FilesystemIterator;
+use ParseError;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
-use RecursiveRegexIterator;
 use ReflectionAttribute;
 use ReflectionClass;
 use ReflectionException;
-use RegexIterator;
 use RuntimeException;
+use SplFileInfo;
 
 /**
  * Simple helper class to discover classes in a given directory
@@ -44,19 +45,26 @@ final class Discovery
     /**
      * Set the cache directory for discovered classes.
      *
-     * If a cache key is provided when calling get(), the results will be cached in this directory and reused if the source files have not changed.
+     * If a cache key is provided when calling get(), the results will be cached in this directory and reused while the discovered source files stay the same.
+     * Pass null to disable caching.
+     *
+     * Safe to call from concurrent processes (e.g. parallel test runners) sharing the same directory.
      *
      * @param  non-empty-string|null  $cacheDirectory
+     *
+     * @throws RuntimeException If the cache directory cannot be created
      */
     public static function setCacheDirectory(?string $cacheDirectory): void {
-        if (is_string($cacheDirectory) && ! is_dir($cacheDirectory) && ! mkdir($cacheDirectory, 0755, true) && ! is_dir($cacheDirectory)) {
-            throw new RuntimeException(sprintf('Failed to create "%s" was not created', $cacheDirectory));
-        }
-
         if ($cacheDirectory !== null) {
             // Ensure cache directory path does not end with a slash
             $cacheDirectory = rtrim($cacheDirectory, "\\/ \n\r\t\v\0");
             assert( ! empty($cacheDirectory), 'Cache directory cannot be empty');
+
+            // Another process may create the directory between is_dir() and mkdir(), so a failed mkdir() is only an error when the directory still
+            // does not exist. The warning is suppressed, because error handlers (e.g. Laravel's) turn it into an exception before the recheck runs.
+            if ( ! is_dir($cacheDirectory) && ! @mkdir($cacheDirectory, 0755, true) && ! is_dir($cacheDirectory)) {
+                throw new RuntimeException(sprintf('Cache directory "%s" could not be created', $cacheDirectory));
+            }
         }
 
         self::$cacheDirectory = $cacheDirectory;
@@ -91,78 +99,138 @@ final class Discovery
      * @return class-string[]
      *
      * @throws ReflectionException
+     * @throws RuntimeException If the cache file cannot be written
      */
     public function get(?string $cacheKey = null): array {
-        ['time' => $time, 'classes' => $classes] = $this->findClasses($this->directory);
-        $cacheFile = null;
-        if ($cacheKey !== null && self::$cacheDirectory !== null) {
-            // Cache file name is hashed to avoid issues with special characters and length limits
-            $cacheFile = self::$cacheDirectory . '/discovery_' . md5($cacheKey) . '.php';
-            if (file_exists($cacheFile) && filemtime($cacheFile) >= $time) {
-                /** @var class-string[] $cacheData */
-                $cacheData = require $cacheFile; // Load cached classes
-
-                return $cacheData;
-            }
+        $files = $this->findFiles();
+        if ($cacheKey === null || self::$cacheDirectory === null) {
+            return $this->filterClasses($files);
         }
 
-        $filteredClasses = array_values(
-            array_filter($classes, function ($class) {
-                $reflection = new ReflectionClass($class);
+        // The cache file is scoped to the discovery setup, so the same key used for different directories or filters does not share entries.
+        // The name is hashed to avoid issues with special characters and length limits.
+        $cacheFile = self::$cacheDirectory . '/discovery_' . md5(serialize([$cacheKey, $this->directory, $this->rootNamespace, $this->attributes, $this->interfaces])) . '.php';
+        // Any added, removed or modified source file invalidates the cache
+        $fingerprint = md5(serialize($files));
 
-                // Filter attributes
-                if (array_any($this->attributes, fn ($attribute) => count($reflection->getAttributes($attribute, ReflectionAttribute::IS_INSTANCEOF)) === 0)) {
-                    return false;
-                }
-
-                // Filter interfaces
-                if (array_any($this->interfaces, fn ($interface) => ! $reflection->implementsInterface($interface))) {
-                    return false;
-                }
-
-                return true;
-            }),
-        );
-
-        if ($cacheFile !== null) {
-            // Cache the filtered classes
-            file_put_contents($cacheFile, '<?php return ' . var_export($filteredClasses, true) . ';');
+        $cached = self::readCache($cacheFile);
+        if ($cached !== null && $cached['fingerprint'] === $fingerprint) {
+            return $cached['classes'];
         }
 
-        return $filteredClasses;
+        $classes = $this->filterClasses($files);
+        self::writeCache($cacheFile, ['fingerprint' => $fingerprint, 'classes' => $classes]);
+
+        return $classes;
     }
 
     /**
-     * @param  non-empty-string  $directory
-     * @return array{time: int, classes: class-string[]}
+     * @return array{fingerprint: string, classes: class-string[]}|null Null when the cache file is missing or unusable
      */
-    private function findClasses(string $directory): array {
-        $directoryIterator = new RecursiveDirectoryIterator($directory, RecursiveDirectoryIterator::SKIP_DOTS);
-        $iteratorIterator = new RecursiveIteratorIterator($directoryIterator);
-        $iterator = new RegexIterator(
-            $iteratorIterator,
-            '/^.+\.php$/i',
-            RecursiveRegexIterator::GET_MATCH,
-        );
+    private static function readCache(string $cacheFile): ?array {
+        if ( ! is_file($cacheFile)) {
+            return null;
+        }
 
-        $latestUpdate = 0;
-        $classes = [];
-        /** @var array{0:string} $file */
-        foreach ($iterator as $file) {
-            // Normalize file path to class name
-            $filePath = $file[0];
-            $relativePath = str_replace($this->directory . '/', '', $filePath);
-            $className = ltrim($this->rootNamespace . '\\' . str_replace(['/', '.php'], ['\\', ''], $relativePath), '\\');
-            if ( ! class_exists($className)) {
-                continue;
-            }
-            $classes[] = $className;
-            $fileMTime = filemtime($filePath);
-            if ($fileMTime !== false && $fileMTime > $latestUpdate) {
-                $latestUpdate = $fileMTime;
+        try {
+            // Returns false if another process removed the file in the meantime
+            $data = @include $cacheFile;
+        } catch (ParseError) {
+            // Corrupted cache file (e.g. a partial write by an older version); it gets rebuilt
+            return null;
+        }
+
+        if ( ! is_array($data) || ! is_string($data['fingerprint'] ?? null) || ! is_array($data['classes'] ?? null)) {
+            return null;
+        }
+
+        /** @var array{fingerprint: string, classes: class-string[]} $data */
+        return $data;
+    }
+
+    /**
+     * Write the cache atomically, so a concurrent reader never includes a partially written file
+     *
+     * @param  array{fingerprint: string, classes: class-string[]}  $data
+     *
+     * @throws RuntimeException If the cache file cannot be written
+     */
+    private static function writeCache(string $cacheFile, array $data): void {
+        // The temporary file lives in the same directory, so rename() stays on one filesystem and replaces the target atomically
+        $tempFile = $cacheFile . '.' . bin2hex(random_bytes(8)) . '.tmp';
+        if (@file_put_contents($tempFile, '<?php return ' . var_export($data, true) . ';' . PHP_EOL) === false) {
+            throw new RuntimeException(sprintf('Failed to write discovery cache file "%s"', $tempFile));
+        }
+
+        if ( ! @rename($tempFile, $cacheFile)) {
+            @unlink($tempFile);
+            // Some platforms refuse to replace a file another process is renaming at the same time; its content is equivalent
+            if ( ! is_file($cacheFile)) {
+                throw new RuntimeException(sprintf('Failed to write discovery cache file "%s"', $cacheFile));
             }
         }
 
-        return ['time' => $latestUpdate, 'classes' => $classes];
+        // Make sure a cached opcode version of the previous cache file is not served
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($cacheFile, true);
+        }
+    }
+
+    /**
+     * Find all PHP files in the discovery directory
+     *
+     * @return array<string, int> Modification times keyed by file path relative to the discovery directory, sorted by path
+     */
+    private function findFiles(): array {
+        $iterator = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($this->directory, FilesystemIterator::SKIP_DOTS),
+        );
+
+        $files = [];
+        /** @var SplFileInfo $file */
+        foreach ($iterator as $file) {
+            if ( ! $file->isFile() || strcasecmp($file->getExtension(), 'php') !== 0) {
+                continue;
+            }
+            $files[str_replace($this->directory . '/', '', $file->getPathname())] = $file->getMTime();
+        }
+        ksort($files, SORT_STRING);
+
+        return $files;
+    }
+
+    /**
+     * Load classes from the discovered files and filter them by the configured attributes and interfaces
+     *
+     * @param  array<string, int>  $files
+     * @return class-string[]
+     *
+     * @throws ReflectionException
+     */
+    private function filterClasses(array $files): array {
+        $classes = [];
+        foreach (array_keys($files) as $relativePath) {
+            // Normalize file path to class name
+            $className = ltrim($this->rootNamespace . '\\' . str_replace('/', '\\', substr($relativePath, 0, -4)), '\\');
+            if ( ! class_exists($className)) {
+                continue;
+            }
+
+            $reflection = new ReflectionClass($className);
+
+            // Filter attributes
+            if (array_any($this->attributes, fn ($attribute) => count($reflection->getAttributes($attribute, ReflectionAttribute::IS_INSTANCEOF)) === 0)) {
+                continue;
+            }
+
+            // Filter interfaces
+            if (array_any($this->interfaces, fn ($interface) => ! $reflection->implementsInterface($interface))) {
+                continue;
+            }
+
+            $classes[] = $className;
+        }
+
+        return $classes;
     }
 }
